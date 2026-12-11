@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from .catalog import CASES, DRILLS
-from .workspace import WaveWorkspace
+from .workspace import CORE_GATES, WaveWorkspace, compute_gates, conclusion_text
 
 ROOT = Path(
     os.environ.get("弦笼目录")
@@ -39,53 +39,75 @@ class DrillBody(BaseModel):
     编号: str = Field(min_length=1)
 
 
-def _gates(solve: dict[str, Any] | None, asan: dict[str, Any] | None) -> dict[str, Any]:
-    s = solve or ws._last_solve or {}
-    a = asan if asan is not None else ws._last_asan
-    faults = ws.stats.process_faults
-    solve_ms = float(s.get("耗时毫秒") or 0)
-    asan_ms = float((a or {}).get("耗时毫秒") or 0) if a else 0.0
-    asan_clean = (a or {}).get("安检净")
+def _case_title(case_id: str | None) -> str | None:
+    for c in CASES:
+        if c["编号"] == case_id:
+            return c["标题"]
+    return None
+
+
+def _round_gates() -> dict[str, Any]:
+    """台面门闩：只取当前轮次的求解与安检当场合取，不跨轮拼凑。"""
+    return compute_gates(ws.round.solve, ws.round.asan, ws.stats.process_faults, SOLVE_MS_LIMIT, ASAN_MS_LIMIT)
+
+
+def _shift() -> dict[str, int]:
     return {
-        "进程异常": {
-            "通过": faults == 0,
-            "实际": faults,
-            "上限": 0,
-            "说明": "求解/安检不得异常退出",
-        },
-        "稳定比": {
-            "通过": bool(s.get("稳定比通过")),
-            "实际": s.get("稳定比"),
-            "说明": "稳定比须落在门内",
-        },
-        "能量漂移": {
-            "通过": bool(s.get("能量通过")),
-            "实际": s.get("能量漂移"),
-            "说明": "能量漂移须落在门内",
-        },
-        "对照误差": {
-            "通过": bool(s.get("对照通过")),
-            "实际": s.get("最大对照误差"),
-            "说明": "与参考解最大误差须落在门内",
-        },
-        "求解耗时": {
-            "通过": solve_ms <= SOLVE_MS_LIMIT if s else False,
-            "实际毫秒": round(solve_ms, 2),
-            "上限毫秒": SOLVE_MS_LIMIT,
-            "说明": "单次求解耗时",
-        },
-        "内存安检": {
-            "通过": bool(asan_clean) if asan_clean is not None else False,
-            "实际": "净" if asan_clean else ("未跑" if asan_clean is None else "红"),
-            "说明": "净化编译下不得非法访问",
-        },
-        "安检耗时": {
-            "通过": (asan_ms <= ASAN_MS_LIMIT) if a else False,
-            "实际毫秒": round(asan_ms, 2) if a else None,
-            "上限毫秒": ASAN_MS_LIMIT,
-            "说明": "单次安检耗时",
-        },
+        "求解次数": ws.stats.solve_count,
+        "安检次数": ws.stats.asan_count,
+        "演练次数": ws.stats.drill_count,
     }
+
+
+def _fmt_gate_line(name: str, gate: dict[str, Any], value: Any) -> str:
+    if not gate["已跑"]:
+        return f"{name}：未跑"
+    mark = "过" if gate["通过"] else "红"
+    return f"{name}：{value}（{mark}）"
+
+
+def _summary_lines() -> list[str]:
+    """弦况摘要：与台面门闩同一轮次、同一来源。
+
+    任一核心门亮红或未跑，整包通过一律是否；
+    求解耗时与安检耗时须当轮双过，进程异常须为零。
+    """
+    g = _round_gates()
+    r = ws.round
+    s = r.solve or {}
+    title = _case_title(r.case_id) or "（尚未求解）"
+    asan_gate = g["内存安检"]
+    if not asan_gate["已跑"]:
+        asan_line = "内存安检：未跑"
+    else:
+        asan_line = f"内存安检：{asan_gate['实际']}（{'过' if asan_gate['通过'] else '未过'}）"
+    lines = [
+        "弦况摘要",
+        f"轮次：第{r.round_id}轮",
+        f"工况：{title}（{r.case_id or '无'}）",
+        _fmt_gate_line("稳定比", g["稳定比"], s.get("稳定比")),
+        _fmt_gate_line("能量漂移", g["能量漂移"], s.get("能量漂移")),
+        _fmt_gate_line("最大对照误差", g["对照误差"], s.get("最大对照误差")),
+        asan_line,
+        (
+            f"求解耗时：{g['求解耗时']['实际毫秒']} ms（上限 {g['求解耗时']['上限毫秒']} ms，"
+            + ("过" if g["求解耗时"]["通过"] else "红") + "）"
+            if g["求解耗时"]["已跑"]
+            else "求解耗时：未跑"
+        ),
+        (
+            f"安检耗时：{g['安检耗时']['实际毫秒']} ms（上限 {g['安检耗时']['上限毫秒']} ms，"
+            + ("过" if g["安检耗时"]["通过"] else "红") + "）"
+            if g["安检耗时"]["已跑"]
+            else "安检耗时：未跑"
+        ),
+        f"进程异常：{g['进程异常']['实际']}（{'过' if g['进程异常']['通过'] else '红'}）",
+        f"四门同轮：{'齐' if g['四门同轮']['通过'] else '未齐'}",
+        f"整包通过：{'是' if g['整包通过']['通过'] else '否'}",
+        f"求解器自评：{s.get('摘要') or '（本轮尚未求解）'}",
+        f"求解次数：{ws.stats.solve_count}；安检次数：{ws.stats.asan_count}；演练次数：{ws.stats.drill_count}",
+    ]
+    return lines
 
 
 @app.on_event("startup")
@@ -106,6 +128,8 @@ def status():
         "安检次数": ws.stats.asan_count,
         "演练次数": ws.stats.drill_count,
         "进程异常": ws.stats.process_faults,
+        "轮次": ws.round.round_id,
+        "当前工况": ws.round.case_id,
         "工况数": len(CASES),
         "编译器就绪": tools["编译器"],
         "构建器就绪": tools["构建器"],
@@ -128,12 +152,9 @@ def solve(body: CaseBody):
     r = ws.solve(body.编号, SOLVE_MS_LIMIT)
     return {
         "结果": r,
-        "门闩": _gates(r, None),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "安检次数": ws.stats.asan_count,
-            "演练次数": ws.stats.drill_count,
-        },
+        "轮次": ws.round.round_id,
+        "门闩": _round_gates(),
+        "班次": _shift(),
     }
 
 
@@ -145,12 +166,9 @@ def asan(body: CaseBody):
     r = ws.asan_run(body.编号, ASAN_MS_LIMIT)
     return {
         "结果": r,
-        "门闩": _gates(ws._last_solve, r),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "安检次数": ws.stats.asan_count,
-            "演练次数": ws.stats.drill_count,
-        },
+        "轮次": ws.round.round_id,
+        "门闩": _round_gates(),
+        "班次": _shift(),
     }
 
 
@@ -160,11 +178,9 @@ def drill(body: DrillBody):
     if not d:
         raise HTTPException(400, "未知演练")
     case_id = d["工况"]
-    solve_r = ws.solve(case_id, SOLVE_MS_LIMIT)
-    asan_r = None
-    if d.get("要安检"):
-        asan_r = ws.asan_run(case_id, ASAN_MS_LIMIT)
-    ws.stats.drill_count += 1
+    # 演练在旁侧专场真跑：计数照记，但不改写台面轮次；
+    # 演练门闩由本场求解/安检当场合取，安检未跑的场次不得借旧净态。
+    solve_r, asan_r = ws.drill_run(case_id, bool(d.get("要安检")), SOLVE_MS_LIMIT, ASAN_MS_LIMIT)
 
     checks = []
     if "期望总通过" in d:
@@ -181,37 +197,26 @@ def drill(body: DrillBody):
         "安检": asan_r,
         "核对": [{"项": k, "通过": v} for k, v in checks],
         "演练通过": passed,
-        "门闩": _gates(solve_r, asan_r),
-        "班次": {
-            "求解次数": ws.stats.solve_count,
-            "安检次数": ws.stats.asan_count,
-            "演练次数": ws.stats.drill_count,
-        },
+        "门闩": compute_gates(solve_r, asan_r, ws.stats.process_faults, SOLVE_MS_LIMIT, ASAN_MS_LIMIT),
+        "台面轮次": ws.round.round_id,
+        "班次": _shift(),
     }
 
 
 @app.get("/api/last")
 def last():
+    gates = _round_gates()
     return {
-        "最近求解": ws._last_solve,
-        "最近安检": ws._last_asan,
-        "门闩": _gates(ws._last_solve, ws._last_asan),
+        "轮次": ws.round.round_id,
+        "工况": ws.round.case_id,
+        "最近求解": ws.round.solve,
+        "最近安检": ws.round.asan,
+        "门闩": gates,
+        "结论": conclusion_text(ws.round, gates, _case_title(ws.round.case_id)),
     }
 
 
 @app.get("/api/export")
 def export():
-    s = ws._last_solve or {}
-    a = ws._last_asan or {}
-    lines = [
-        f"弦况摘要",
-        f"工况：{s.get('工况标题') or '（尚未求解）'}",
-        f"总通过：{'是' if s.get('总通过') else '否'}",
-        f"稳定比：{s.get('稳定比')}（{'过' if s.get('稳定比通过') else '红'}）",
-        f"能量漂移：{s.get('能量漂移')}（{'过' if s.get('能量通过') else '红'}）",
-        f"最大对照误差：{s.get('最大对照误差')}（{'过' if s.get('对照通过') else '红'}）",
-        f"安检：{a.get('安检说明') or '未跑'}",
-        f"摘要：{s.get('摘要') or ''}",
-        f"求解次数：{ws.stats.solve_count}；安检次数：{ws.stats.asan_count}；演练次数：{ws.stats.drill_count}",
-    ]
-    return {"文本": "\n".join(lines), "行": lines}
+    lines = _summary_lines()
+    return {"文本": "\n".join(lines), "行": lines, "轮次": ws.round.round_id}

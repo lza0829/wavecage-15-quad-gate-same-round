@@ -21,11 +21,25 @@ class Stats:
 
 
 @dataclass
+class RoundState:
+    """台面轮次：同一工况上的一次求解 + 一次安检。
+
+    只有同属一轮（同工况、未被其他工况打断）的求解与安检，
+    才允许合取成四门裁决；切换弦册（换工况）立即翻轮，
+    旧轮的安检净态不得挪进新轮。
+    """
+
+    round_id: int = 0
+    case_id: str | None = None
+    solve: dict[str, Any] | None = None
+    asan: dict[str, Any] | None = None
+
+
+@dataclass
 class WaveWorkspace:
     root: Path
     stats: Stats = field(default_factory=Stats)
-    _last_solve: dict[str, Any] | None = None
-    _last_asan: dict[str, Any] | None = None
+    round: RoundState = field(default_factory=RoundState)
     _bin_normal: Path | None = None
     _bin_asan: Path | None = None
 
@@ -37,6 +51,17 @@ class WaveWorkspace:
         self.build_n = self.cpp / "build-normal"
         self.build_a = self.cpp / "build-asan"
 
+    # ---- 轮次 ----
+    def _touch_round(self, case_id: str) -> RoundState:
+        """同工况续轮，换工况翻轮（清空旧轮的求解/安检残留）。"""
+        if self.round.case_id != case_id:
+            self.round.round_id += 1
+            self.round.case_id = case_id
+            self.round.solve = None
+            self.round.asan = None
+        return self.round
+
+    # ---- 构建 ----
     def ensure_builds(self) -> dict[str, bool]:
         ok_n = self._cmake_build(self.build_n, asan=False)
         ok_a = self._cmake_build(self.build_a, asan=True)
@@ -47,9 +72,17 @@ class WaveWorkspace:
     def _cmake_build(self, build_dir: Path, asan: bool) -> bool:
         build_dir.mkdir(parents=True, exist_ok=True)
         bin_path = build_dir / "wavecage_run"
-        if bin_path.exists() and bin_path.stat().st_mtime >= (self.cpp / "CMakeLists.txt").stat().st_mtime:
-            # still rebuild if any src newer — simple always configure once
-            pass
+        # 源码未动则跳过重新配置与构建，避免每次请求都全量 cmake。
+        if bin_path.exists():
+            mtime = bin_path.stat().st_mtime
+            srcs = (
+                [self.cpp / "CMakeLists.txt"]
+                + list((self.cpp / "src").glob("*.cpp"))
+                + list((self.cpp / "apps").glob("*.cpp"))
+                + list((self.cpp / "include").rglob("*.hpp"))
+            )
+            if all(mtime >= s.stat().st_mtime for s in srcs):
+                return True
         cmake = [
             "cmake",
             "-S",
@@ -79,6 +112,7 @@ class WaveWorkspace:
             "净化二进制": built["净化编译"],
         }
 
+    # ---- 结果解析 ----
     def _parse_kv(self, text: str) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for line in text.splitlines():
@@ -121,13 +155,16 @@ class WaveWorkspace:
             "原始退出码": None,
         }
 
+    # ---- 子进程 ----
     def _run_bin(self, asan: bool, case_id: str, time_limit_ms: float) -> dict[str, Any]:
         self.ensure_builds()
         bin_path = self._bin_asan if asan else self._bin_normal
         assert bin_path is not None
         env = os.environ.copy()
         if asan:
-            env["ASAN_OPTIONS"] = "halt_on_error=1:abort_on_error=1:detect_leaks=0"
+            # halt_on_error 让安检在首个错误处停下并以退出码 1 收场：
+            # 安检报红是净态裁决，不算进程异常；只有真正的崩溃（信号）才计入进程异常。
+            env["ASAN_OPTIONS"] = "halt_on_error=1:detect_leaks=0"
         t0 = time.perf_counter()
         try:
             proc = subprocess.run(
@@ -212,16 +249,146 @@ class WaveWorkspace:
 
         return parsed
 
+    # ---- 台面动作（进轮次）----
     def solve(self, case_id: str, time_limit_ms: float) -> dict[str, Any]:
         r = self._run_bin(False, case_id, time_limit_ms)
         self.stats.solve_count += 1
         self.stats.last_solve_ms = float(r.get("耗时毫秒") or 0)
-        self._last_solve = r
+        self._touch_round(case_id)
+        self.round.solve = r
         return r
 
     def asan_run(self, case_id: str, time_limit_ms: float) -> dict[str, Any]:
         r = self._run_bin(True, case_id, time_limit_ms)
         self.stats.asan_count += 1
         self.stats.last_asan_ms = float(r.get("耗时毫秒") or 0)
-        self._last_asan = r
+        self._touch_round(case_id)
+        self.round.asan = r
         return r
+
+    # ---- 演练动作（独立专场，不污染台面轮次）----
+    def drill_run(
+        self, case_id: str, need_asan: bool, solve_limit_ms: float, asan_limit_ms: float
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """演练在旁侧专场真跑，计数照记，但绝不改写台面轮次。
+
+        四门汇总裁决不采信旁侧演练的产物；演练自己的门闩由本次
+        专场的求解/安检当场合取（同一次演练即同一轮）。
+        """
+        solve_r = self._run_bin(False, case_id, solve_limit_ms)
+        self.stats.solve_count += 1
+        self.stats.last_solve_ms = float(solve_r.get("耗时毫秒") or 0)
+        asan_r = None
+        if need_asan:
+            asan_r = self._run_bin(True, case_id, asan_limit_ms)
+            self.stats.asan_count += 1
+            self.stats.last_asan_ms = float(asan_r.get("耗时毫秒") or 0)
+        self.stats.drill_count += 1
+        return solve_r, asan_r
+
+
+# ---- 四门同轮合取 ----
+CORE_GATES = ("稳定比", "能量漂移", "对照误差", "内存安检")
+
+
+def compute_gates(
+    solve: dict[str, Any] | None,
+    asan: dict[str, Any] | None,
+    process_faults: int,
+    solve_ms_limit: float,
+    asan_ms_limit: float,
+) -> dict[str, Any]:
+    """由同一轮的求解与安检当场合取七道门。
+
+    稳定比/能量漂移/对照误差取自本轮求解，内存安检取自本轮安检；
+    求解耗时与安检耗时看本轮实测；进程异常看全局计数。
+    任一核心门未跑即不算绿，更不得合取成整包通过。
+    """
+    solve_ms = float((solve or {}).get("耗时毫秒") or 0) if solve else None
+    asan_ms = float((asan or {}).get("耗时毫秒") or 0) if asan else None
+    asan_clean = (asan or {}).get("安检净") if asan else None
+
+    gates: dict[str, Any] = {
+        "稳定比": {
+            "已跑": solve is not None,
+            "通过": bool(solve and solve.get("稳定比通过")),
+            "实际": (solve or {}).get("稳定比"),
+            "说明": "稳定比须落在门内",
+        },
+        "能量漂移": {
+            "已跑": solve is not None,
+            "通过": bool(solve and solve.get("能量通过")),
+            "实际": (solve or {}).get("能量漂移"),
+            "说明": "能量漂移须落在门内",
+        },
+        "对照误差": {
+            "已跑": solve is not None,
+            "通过": bool(solve and solve.get("对照通过")),
+            "实际": (solve or {}).get("最大对照误差"),
+            "说明": "与参考解最大误差须落在门内",
+        },
+        "内存安检": {
+            "已跑": asan is not None,
+            "通过": bool(asan_clean) if asan_clean is not None else False,
+            "实际": ("净" if asan_clean else "红") if asan_clean is not None else "未跑",
+            "说明": "净化编译下不得非法访问",
+        },
+        "求解耗时": {
+            "已跑": solve is not None,
+            "通过": (solve_ms <= solve_ms_limit) if solve_ms is not None else False,
+            "实际毫秒": round(solve_ms, 2) if solve_ms is not None else None,
+            "上限毫秒": solve_ms_limit,
+            "说明": "单次求解耗时",
+        },
+        "安检耗时": {
+            "已跑": asan is not None,
+            "通过": (asan_ms <= asan_ms_limit) if asan_ms is not None else False,
+            "实际毫秒": round(asan_ms, 2) if asan_ms is not None else None,
+            "上限毫秒": asan_ms_limit,
+            "说明": "单次安检耗时",
+        },
+        "进程异常": {
+            "已跑": True,
+            "通过": process_faults == 0,
+            "实际": process_faults,
+            "上限": 0,
+            "说明": "求解/安检不得异常退出",
+        },
+    }
+    quad_ok = all(gates[name]["通过"] for name in CORE_GATES)
+    gates["四门同轮"] = {
+        "通过": quad_ok,
+        "说明": "稳定比/能量漂移/对照误差/内存安检须同轮齐绿",
+    }
+    gates["整包通过"] = {
+        "通过": bool(
+            quad_ok
+            and gates["求解耗时"]["通过"]
+            and gates["安检耗时"]["通过"]
+            and gates["进程异常"]["通过"]
+        ),
+        "说明": "四门同轮齐绿且耗时双过、进程异常为零，才许整包通过",
+    }
+    return gates
+
+
+def conclusion_text(round_state: RoundState, gates: dict[str, Any], case_title: str | None) -> str:
+    """台面一句话结论：与门闩同一来源，绝不单独改写。"""
+    where = f"第{round_state.round_id}轮"
+    what = case_title or round_state.case_id or "未选工况"
+    if gates["整包通过"]["通过"]:
+        return f"{where}·{what}：四门同轮齐绿，整包通过"
+    missing = [n for n in CORE_GATES if not gates[n]["已跑"]]
+    red = [n for n in CORE_GATES if gates[n]["已跑"] and not gates[n]["通过"]]
+    parts: list[str] = []
+    if red:
+        parts.append("、".join(red) + "红")
+    if missing:
+        parts.append("、".join(missing) + "未跑")
+    if not parts:
+        if not gates["进程异常"]["通过"]:
+            parts.append("进程异常")
+        elif not (gates["求解耗时"]["通过"] and gates["安检耗时"]["通过"]):
+            parts.append("耗时超限")
+    detail = "；".join(parts) if parts else "门未齐"
+    return f"{where}·{what}：{detail}，整包未过"

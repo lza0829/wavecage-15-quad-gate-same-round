@@ -19,7 +19,9 @@ target_compile_options(wavecage_core PRIVATE -Wall -Wextra -O1)
 
 if(WAVECAGE_ASAN)
   target_compile_options(wavecage_core PUBLIC -fsanitize=address -fno-omit-frame-pointer)
-  target_link_options(wavecage_core PUBLIC -fsanitize=address -fno-omit-frame-pointer)
+  # -no-pie：固定装载地址，规避 PIE+ASLR 下净化运行时影子内存映射的偶发启动崩溃，
+  # 保证安检门每轮都能跑出确定结果。
+  target_link_options(wavecage_core PUBLIC -fsanitize=address -fno-omit-frame-pointer -no-pie)
 endif()
 
 add_executable(wavecage_run apps/run_case.cpp)

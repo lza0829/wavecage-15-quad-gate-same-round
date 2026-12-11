@@ -139,8 +139,8 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ 编号: drillId }),
       });
+      // 演练裁决只落在演练条内，右侧闸列始终是台面当轮，不被旁侧演练顶换。
       setDrillResult(r);
-      setGates(r.门闩);
       await refresh();
     } catch (e) {
       setErr(String(e.message || e));
@@ -150,6 +150,7 @@ export default function App() {
   };
 
   const g = gates || {};
+  const gateOk = (name) => (g[name] ? (g[name].已跑 ? !!g[name].通过 : null) : null);
   const cflRatio = solve?.稳定比 != null ? Math.min(1, Number(solve.稳定比) / 1.2) : 0;
   const driftRatio =
     solve?.能量漂移 != null ? Math.min(1, 1 - Math.min(1, Number(solve.能量漂移) * 8)) : 0;
@@ -197,7 +198,7 @@ export default function App() {
         </div>
 
         <div className="rail-meta">
-          求解 {status?.求解次数 ?? 0} · 安检 {status?.安检次数 ?? 0} · 演练{" "}
+          轮次 {status?.轮次 ?? 0} · 求解 {status?.求解次数 ?? 0} · 安检 {status?.安检次数 ?? 0} · 演练{" "}
           {status?.演练次数 ?? 0}
           <br />
           普通二进制 {status?.普通二进制就绪 ? "就绪" : "缺"} · 净化二进制{" "}
@@ -252,45 +253,67 @@ export default function App() {
           <div className="note">弦床空闲。选定工况后点「推进求解」，轮廓与抽样会落在这里。</div>
         )}
 
-        <div className="note">{solve?.摘要 || status?.说明 || ""}</div>
+        <div className="note">{last?.结论 || solve?.摘要 || status?.说明 || ""}</div>
       </main>
 
       <aside className="gates">
-        <h3>闸列</h3>
+        <h3>闸列{last?.轮次 != null ? ` · 第${last.轮次}轮` : ""}</h3>
         <Meter
           title="稳定比"
           value={solve?.稳定比 != null ? Number(solve.稳定比).toFixed(4) : null}
-          ok={solve ? !!solve.稳定比通过 : null}
-          ratio={solve ? (solve.稳定比通过 ? 0.85 : cflRatio) : 0}
+          ok={gateOk("稳定比")}
+          ratio={solve ? (gateOk("稳定比") ? 0.85 : cflRatio) : 0}
         />
         <Meter
           title="能量漂移"
           value={solve?.能量漂移 != null ? Number(solve.能量漂移).toFixed(5) : null}
-          ok={solve ? !!solve.能量通过 : null}
-          ratio={solve ? (solve.能量通过 ? Math.max(0.35, driftRatio) : 0.2) : 0}
+          ok={gateOk("能量漂移")}
+          ratio={solve ? (gateOk("能量漂移") ? Math.max(0.35, driftRatio) : 0.2) : 0}
         />
         <Meter
           title="对照误差"
           value={solve?.最大对照误差 != null ? Number(solve.最大对照误差).toFixed(6) : null}
-          ok={solve ? !!solve.对照通过 : null}
-          ratio={solve ? (solve.对照通过 ? Math.max(0.4, errRatio) : 0.18) : 0}
+          ok={gateOk("对照误差")}
+          ratio={solve ? (gateOk("对照误差") ? Math.max(0.4, errRatio) : 0.18) : 0}
         />
         <Meter
           title="内存安检"
           value={asan ? (asan.安检净 ? "净" : "红") : null}
-          ok={asan ? !!asan.安检净 : null}
+          ok={gateOk("内存安检")}
           ratio={asan ? (asan.安检净 ? 1 : 0.25) : 0}
         />
         <Meter
           title="求解耗时"
           value={
-            solve?.耗时毫秒 != null
-              ? `${Number(solve.耗时毫秒).toFixed(1)} ms`
-              : null
+            g.求解耗时?.实际毫秒 != null ? `${Number(g.求解耗时.实际毫秒).toFixed(1)} ms` : null
           }
-          ok={g.求解耗时 ? !!g.求解耗时.通过 : solve ? !!solve.耗时通过 : null}
+          ok={gateOk("求解耗时")}
           ratio={solve ? 0.7 : 0}
         />
+        <Meter
+          title="安检耗时"
+          value={
+            g.安检耗时?.实际毫秒 != null ? `${Number(g.安检耗时.实际毫秒).toFixed(1)} ms` : null
+          }
+          ok={gateOk("安检耗时")}
+          ratio={asan ? 0.7 : 0}
+        />
+        <Meter
+          title="进程异常"
+          value={g.进程异常 ? `${g.进程异常.实际}` : null}
+          ok={gateOk("进程异常")}
+          ratio={g.进程异常?.通过 ? 1 : 0.2}
+        />
+        <div
+          className="note"
+          style={{
+            background: "transparent",
+            color: g.整包通过?.通过 ? "#7fe0b2" : "#e8a2a2",
+            borderColor: g.整包通过?.通过 ? "#3a7a5c" : "#7a3a3a",
+          }}
+        >
+          {last?.结论 || "闸列与弦床同轮对照。"}
+        </div>
         <div className="note" style={{ background: "transparent", color: "#93a0b8", borderColor: "#3a7a5c" }}>
           {asan?.安检说明 || "安检未跑。闸列与弦床同轮对照。"}
         </div>
@@ -328,6 +351,19 @@ export default function App() {
                   </li>
                 ))}
               </ul>
+              {drillResult.门闩 ? (
+                <ul className="checks">
+                  {["稳定比", "能量漂移", "对照误差", "内存安检"].map((n) => {
+                    const dg = drillResult.门闩[n];
+                    const ok = dg ? (dg.已跑 ? !!dg.通过 : null) : null;
+                    return (
+                      <li key={n} className={ok == null ? "" : ok ? "ok" : "bad"}>
+                        {n}:{ok == null ? "未跑" : ok ? "过" : "红"}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
             </>
           ) : null}
         </section>
